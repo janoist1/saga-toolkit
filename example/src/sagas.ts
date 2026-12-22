@@ -1,5 +1,5 @@
 import { call } from 'redux-saga/effects'
-import { takeEveryAsync, takeLatestAsync, putAsync, takeAggregateAsync, SagaActionFromCreator } from 'saga-toolkit'
+import { takeEveryAsync, takeLatestAsync, putAsync, takeAggregateAsync, SagaPendingAction } from 'saga-toolkit'
 import * as actions from './slices/todoSlice'
 import { Todo } from './types'
 
@@ -41,7 +41,7 @@ const api = {
  *    The return value is automatically dispatched as `addTodo.fulfilled`
  *    Any error thrown is dispatched as `addTodo.rejected`
  */
-function* addTodoSaga(action: SagaActionFromCreator<typeof actions.addTodo>) {
+function* addTodoSaga(action: SagaPendingAction<typeof actions.addTodo>) {
     const { text, simulateError } = action.meta.arg
     // Call API
     const newTodo: Todo = yield call(api.addTodo, text, simulateError)
@@ -54,7 +54,7 @@ function* addTodoSaga(action: SagaActionFromCreator<typeof actions.addTodo>) {
  *    Same as takeEveryAsync, but cancels previous running task if a new 
  *    matching action is dispatched. Perfect for type-ahead search!
  */
-function* searchTodosSaga(action: SagaActionFromCreator<typeof actions.searchTodos>) {
+function* searchTodosSaga(action: SagaPendingAction<typeof actions.searchTodos>) {
     const term = action.meta.arg
     // API Call (will be cancelled by saga-toolkit if user types fast)
     const results: Todo[] = yield call(api.searchTodos, term)
@@ -86,22 +86,25 @@ function* initAppSaga() {
         // We can await another saga action!
         yield putAsync(actions.searchTodos(''))
         console.log('App Initialized.')
-    } catch (e: any) {
-        if (e.message === 'Aborted') return // React StrictMode sometimes triggers this
+    } catch (e) {
+        // React StrictMode mounts twice in development, so the second search supersedes the first
+        if ((e as Error).name === 'AbortError') return
         throw e
     }
 }
 
 export default function* todoSaga() {
+    // Passing the action creator itself type-checks both the action and the worker's return value
+
     // 1. Every addTodo gets handled
-    yield takeEveryAsync(actions.addTodo.pending.type, addTodoSaga)
+    yield takeEveryAsync(actions.addTodo, addTodoSaga)
 
     // 2. Only the latest search is kept
-    yield takeLatestAsync(actions.searchTodos.pending.type, searchTodosSaga)
+    yield takeLatestAsync(actions.searchTodos, searchTodosSaga)
 
     // 3. Duplicate refreshes are aggregated
-    yield takeAggregateAsync(actions.refreshTodos.pending.type, refreshTodosSaga)
+    yield takeAggregateAsync(actions.refreshTodos, refreshTodosSaga)
 
     // 4. App init logic
-    yield takeEveryAsync(actions.initApp.pending.type, initAppSaga)
+    yield takeEveryAsync(actions.initApp, initAppSaga)
 }

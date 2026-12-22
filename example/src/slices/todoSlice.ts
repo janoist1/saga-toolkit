@@ -28,11 +28,8 @@ export const addTodo = createSagaAction<Todo, { text: string; simulateError: boo
 // Action to search todos (demonstrates takeLatestAsync and cancellation)
 export const searchTodos = createSagaAction<Todo[], string>(`${name}/searchTodos`)
 
+// Action to reload the list (demonstrates takeAggregateAsync)
 export const refreshTodos = createSagaAction<Todo[], void>(`${name}/refreshTodos`)
-
-// Action to clear completed (demonstrates standard action)
-export const clearCompleted = createSagaAction<void, void>(`${name}/clearCompleted`)
-
 
 const todoSlice = createSlice({
     name,
@@ -68,15 +65,17 @@ const todoSlice = createSlice({
             state.loading = false
             state.todos = action.payload
         })
-        // Note: We might ignore rejection for search if it was cancelled
-        builder.addCase(searchTodos.rejected, (state, { error }) => {
-            if (error.message !== 'Aborted') {
-                state.loading = false
-                state.error = error.message || 'Search failed'
-            } else {
-                // Just stop loading if aborted
-                state.loading = false
-            }
+        builder.addCase(searchTodos.rejected, (state, { error, meta }) => {
+            // Superseded by a newer search, which is still loading
+            if (meta.aborted) return
+
+            state.loading = false
+            state.error = error.message || 'Search failed'
+        })
+
+        // --- refreshTodos ---
+        builder.addCase(refreshTodos.fulfilled, (state, { payload }) => {
+            state.todos = payload
         })
 
         // --- initApp ---

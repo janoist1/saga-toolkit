@@ -1,16 +1,14 @@
 import { put, take, fork, cancel } from 'redux-saga/effects'
 import type { PutEffect, ActionPattern, ForkEffect } from 'redux-saga/effects'
 import type { Task, Channel } from 'redux-saga'
-import type { Action } from 'redux'
-import { AsyncThunkAction, unwrapResult } from '@reduxjs/toolkit'
-import { SagaWorker, Request, SagaAction, SagaPendingAction } from './types'
-import { wrap, getRequest, getRequestSync, cleanup, createDeferred } from './utils'
-
-/** Worker saga signature enforced by the type-safe (action creator) overloads. */
-type SagaActionWorker<Returned, ThunkArg> = (
-    action: SagaPendingAction<SagaAction<Returned, ThunkArg>>,
-    ...args: any[]
-) => Generator<any, Returned, any> | Promise<Returned>
+// `redux` is not a dependency of this package, so its exports are imported through RTK
+import { unwrapResult } from '@reduxjs/toolkit'
+import type { Action, AsyncThunkAction } from '@reduxjs/toolkit'
+import { argKey } from './argKey'
+import type { AnyFunction, SagaActionWorker } from './internalTypes'
+import type { SagaWorker, SagaAction } from './types'
+import type { BridgedRequest, RegisteredRequest } from './utils'
+import { ABORTED, createDeferred, execute, findRequest, isClaimed, pickUp, release, wrap } from './utils'
 
 // Accepts either a saga action creator (listens on its `pending` type) or a regular pattern
 const resolvePattern = (patternOrCreator: unknown): ActionPattern | Channel<Action> => {
@@ -30,6 +28,15 @@ const takeEveryHelper = (patternOrChannel: ActionPattern | Channel<Action>, work
     }
 })
 
+/**
+ * Runs the worker on every matching action and settles the dispatched promise with its outcome.
+ * Calling `abort()` on the promise cancels the worker.
+ *
+ * Pass the action creator itself to have the action and the return value of the worker type-checked.
+ *
+ * @example
+ * yield takeEveryAsync(fetchUser, fetchUserSaga)
+ */
 export function takeEveryAsync<Returned, ThunkArg>(
     creator: SagaAction<Returned, ThunkArg>,
     saga: SagaActionWorker<Returned, ThunkArg>,
@@ -40,10 +47,17 @@ export function takeEveryAsync<A extends Action = Action>(
     saga: (action: A, ...args: unknown[]) => unknown,
     ...args: unknown[]
 ): ForkEffect<never>
-export function takeEveryAsync(patternOrCreator: unknown, saga: (...args: any[]) => unknown, ...args: unknown[]): ForkEffect<never> {
+export function takeEveryAsync(patternOrCreator: unknown, saga: AnyFunction, ...args: unknown[]): ForkEffect<never> {
     return takeEveryHelper(resolvePattern(patternOrCreator), wrap(saga as SagaWorker), ...args) as ForkEffect<never>
 }
 
+/**
+ * Like `takeEveryAsync`, but a new action cancels the worker that is still running. The promise of the
+ * superseded action rejects with an `AbortError`.
+ *
+ * @example
+ * yield takeLatestAsync(searchUsers, searchUsersSaga)
+ */
 export function takeLatestAsync<Returned, ThunkArg>(
     creator: SagaAction<Returned, ThunkArg>,
     saga: SagaActionWorker<Returned, ThunkArg>,
@@ -54,57 +68,72 @@ export function takeLatestAsync<A extends Action = Action>(
     saga: (action: A, ...args: unknown[]) => unknown,
     ...args: unknown[]
 ): ForkEffect<never>
-export function takeLatestAsync(patternOrCreator: unknown, saga: (...args: any[]) => unknown, ...args: unknown[]): ForkEffect<never> {
+export function takeLatestAsync(patternOrCreator: unknown, saga: AnyFunction, ...args: unknown[]): ForkEffect<never> {
     const pattern = resolvePattern(patternOrCreator)
+    const worker = wrap(saga as SagaWorker)
 
     return fork(function* () {
-        let lastTask: Task | null = null
-        let lastRequestId: string | null = null
+        let lastTask: Task | undefined
 
         while (true) {
-            const action = (yield take(pattern as unknown as ActionPattern)) as { meta?: { requestId?: string } }
-            const requestId = action?.meta?.requestId
-
-            if (lastTask) {
-                if (lastRequestId) {
-                    const lastRequest = getRequestSync(lastRequestId)
-                    if (lastRequest && lastRequest.abort) {
-                        lastRequest.abort()
-                    }
-                }
-                yield cancel(lastTask)
-            }
-
-            lastRequestId = requestId ?? null
-            const worker = wrap(saga as SagaWorker)
+            const action = (yield take(pattern as unknown as ActionPattern)) as Action
+            // Cancelling also rejects the promise of the superseded action (no-op if it has finished)
+            if (lastTask) yield cancel(lastTask)
             lastTask = (yield fork(worker, action, ...args)) as Task
         }
     }) as ForkEffect<never>
 }
 
-// Dedup key for takeAggregateAsync: actions with the same (structurally equal) arg share one run.
-// Args that can't be JSON-serialized (circular refs, functions, symbols, bigints…) must never
-// collide with each other, so objects/functions fall back to identity-based keys and anything
-// else opts out of deduplication entirely (returns null).
-let identitySeq = 0
-const identityKeys = new WeakMap<object, string>()
-const argKey = (arg: unknown): string | null => {
-    if (arg === undefined) return '<undefined>'
-    try {
-        const json = JSON.stringify(arg)
-        if (json !== undefined) return json
-    } catch { /* not serializable */ }
-    if ((typeof arg === 'object' && arg !== null) || typeof arg === 'function') {
-        let key = identityKeys.get(arg as object)
-        if (!key) {
-            key = `<identity:${++identitySeq}>`
-            identityKeys.set(arg as object, key)
+/** One worker run whose outcome is shared by every caller that dispatched the same arg. */
+const createSharedRun = (onAbandoned: () => void) => {
+    const deferred = createDeferred()
+    deferred.promise.catch(() => { }) // callers get the outcome through their own promises
+    const controller = new AbortController()
+    let callers = 0
+
+    /** Settles the request together with the run. The run is aborted once all of its callers have aborted. */
+    function* join(request: BridgedRequest): Generator<unknown, void, unknown> {
+        callers++
+        let registered: RegisteredRequest | undefined
+        try {
+            registered = (yield pickUp(request)) as RegisteredRequest
+        } finally {
+            if (!registered) release(request) // cancelled while waiting
         }
-        return key
+
+        const { signal, deferred: { resolve, reject } } = registered
+        const leave = () => {
+            release(request)
+            if (--callers === 0) {
+                onAbandoned()
+                controller.abort()
+            }
+        }
+
+        if (signal.aborted) {
+            leave()
+            return
+        }
+
+        signal.addEventListener('abort', leave, { once: true })
+        deferred.promise.then(resolve, reject).then(() => {
+            signal.removeEventListener('abort', leave)
+            release(request)
+        })
     }
-    return null
+
+    return { deferred, signal: controller.signal, join }
 }
 
+/**
+ * Like `takeEveryAsync`, but actions dispatched with an equal arg while the worker is running share that
+ * run and its result. Args are compared structurally; Map, File and similar objects by identity.
+ *
+ * Aborting one of the promises does not affect the others. The worker is cancelled once all are aborted.
+ *
+ * @example
+ * yield takeAggregateAsync(refreshUser, refreshUserSaga)
+ */
 export function takeAggregateAsync<Returned, ThunkArg>(
     creator: SagaAction<Returned, ThunkArg>,
     saga: SagaActionWorker<Returned, ThunkArg>,
@@ -115,57 +144,52 @@ export function takeAggregateAsync<A extends Action = Action>(
     saga: (action: A, ...args: unknown[]) => unknown,
     ...args: unknown[]
 ): ForkEffect<never>
-export function takeAggregateAsync(patternOrCreator: unknown, saga: (...args: any[]) => unknown, ...args: unknown[]): ForkEffect<never> {
-    const inFlight = new Map<string, Promise<unknown>>()
+export function takeAggregateAsync(patternOrCreator: unknown, saga: AnyFunction, ...args: unknown[]): ForkEffect<never> {
+    const inFlight = new Map<string, ReturnType<typeof createSharedRun>>()
+    const runAlone = wrap(saga as SagaWorker)
 
     function* wrapper(action: unknown, ...rest: unknown[]): Generator<unknown, void, unknown> {
-        const meta = (action as { meta?: { requestId?: string, arg?: unknown } })?.meta
-        const requestId = meta?.requestId
+        const request = findRequest(action)
+        const key = request ? argKey((action as { meta: { arg?: unknown } }).meta.arg) : null
 
-        if (!requestId) {
-            // Not a saga action — run the worker without promise bridging
-            yield (saga as SagaWorker)(action, ...rest)
+        if (!request || key === null) {
+            yield* runAlone(action, ...rest)
             return
         }
 
-        const key = argKey(meta?.arg)
-
-        if (key === null) {
-            // Arg has no safe identity — run without deduplication
-            yield wrap(saga as SagaWorker)(action, ...rest)
-            return
-        }
+        if (isClaimed(request)) return
 
         const existing = inFlight.get(key)
-
         if (existing) {
-            // A run with the same arg is in flight — share its result
-            const request = (yield getRequest(requestId)) as Request
-            if (request.deferred) {
-                const { resolve, reject } = request.deferred
-                existing.then(resolve, reject).finally(() => cleanup(requestId))
-            }
+            yield* existing.join(request)
             return
         }
 
-        // Leader: register the shared promise synchronously (before any yield!) so
-        // actions dispatched in the same tick join instead of starting their own run
-        const shared = createDeferred()
-        shared.promise.catch(() => { }) // outcome reaches consumers through their own request promises
-        inFlight.set(key, shared.promise)
+        const forget = () => {
+            if (inFlight.get(key) === run) inFlight.delete(key)
+        }
+        const run = createSharedRun(forget)
+        // Must happen before the first yield, so actions dispatched in the same tick can join
+        inFlight.set(key, run)
+
         try {
-            // wrap() settles `shared` synchronously together with the leader's own request
-            yield wrap(saga as SagaWorker, shared)(action, ...rest)
+            yield* run.join(request)
+            yield* execute(saga as SagaWorker, [action, ...rest], run.deferred, run.signal)
         } finally {
-            inFlight.delete(key)
-            // Safety net: if the leader task died without settling (can't normally happen), unblock joiners
-            shared.reject(new Error('Aborted'))
+            forget()
+            run.deferred.reject(ABORTED) // no-op unless cancelled before the worker could start
         }
     }
 
     return takeEveryHelper(resolvePattern(patternOrCreator), wrapper, ...args) as ForkEffect<never>
 }
 
+/**
+ * Dispatches an action from a saga and waits for its result. Throws if the action is rejected.
+ *
+ * @example
+ * const user = yield* putAsync(fetchUser('42')) // typed as User
+ */
 export function* putAsync<Returned = unknown>(
     action: Action | PutEffect | AsyncThunkAction<Returned, unknown, object>,
 ): Generator<PutEffect | Promise<unknown>, Returned, unknown> {

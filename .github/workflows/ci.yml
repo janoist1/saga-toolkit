@@ -20,13 +20,11 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npx vitest run
-      - run: npm run build
+      - run: npm run check
 
-  test-rtk2:
-    name: Test (Redux Toolkit 2.x)
+  # The lockfile pins the oldest supported peers, this job covers the newest ones
+  test-newest-peers:
+    name: Test (Redux Toolkit 2, React 19)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,5 +33,9 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - run: npm install --no-save @reduxjs/toolkit@^2
+      - run: >-
+          npm install --no-save
+          @reduxjs/toolkit@^2 react-redux@^9
+          react@^19 react-dom@^19 @types/react@^19 @types/react-dom@^19
+      - run: npm run typecheck
       - run: npx vitest run

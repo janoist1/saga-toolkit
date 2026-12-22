@@ -1,36 +1,31 @@
 import { createAsyncThunk } from '@reduxjs/toolkit'
-import type { ThunkDispatch } from '@reduxjs/toolkit'
-import type { Action } from 'redux'
-import { addRequest, setRequestAbort } from './utils'
+import { addRequest, announceRequest } from './utils'
 import { SagaAction } from './types'
 
 export * from './types'
 export * from './effects'
 export * from './hooks'
 
+/**
+ * Creates an async thunk whose result comes from a saga instead of a payload creator.
+ *
+ * Connect it to a worker with `takeEveryAsync`, `takeLatestAsync` or `takeAggregateAsync`. The value
+ * returned by the worker resolves the dispatched promise, an error thrown by it rejects the promise.
+ * If no saga picks the action up within 30 seconds, the promise rejects.
+ *
+ * @example
+ * const fetchUser = createSagaAction<User, string>('users/fetchUser')
+ * const user = await dispatch(fetchUser('42')).unwrap()
+ */
 export const createSagaAction = <Returned, ThunkArg = void>(type: string): SagaAction<Returned, ThunkArg> => {
-    const thunk = createAsyncThunk<Returned, ThunkArg>(type, (_, { requestId, signal }) => addRequest(requestId, type, signal) as Promise<Returned>)
+    const thunk = createAsyncThunk<Returned, ThunkArg>(
+        type,
+        (_, { requestId, signal }) => addRequest(requestId, signal) as Promise<Returned>,
+        {
+            // Adds nothing to the action. RTK calls this right before it dispatches `pending`
+            getPendingMeta: ({ requestId }: { requestId: string }) => announceRequest(requestId, `${type}/pending`),
+        },
+    )
 
-    function actionCreator(arg: ThunkArg) {
-        const originalActionCreator = thunk(arg)
-
-        return (dispatch: ThunkDispatch<unknown, unknown, Action>, getState: () => unknown, extra: unknown) => {
-            const promise = originalActionCreator(dispatch, getState, extra)
-            if (promise.requestId) {
-                setRequestAbort(promise.requestId, promise.abort)
-            }
-
-            return promise
-        }
-    }
-
-    Object.assign(actionCreator, {
-        pending: thunk.pending,
-        rejected: thunk.rejected,
-        fulfilled: thunk.fulfilled,
-        typePrefix: thunk.typePrefix,
-        type: (thunk.pending as unknown as { type: string }).type,
-    })
-
-    return actionCreator as unknown as SagaAction<Returned, ThunkArg>
+    return Object.assign(thunk, { type: thunk.pending.type }) as unknown as SagaAction<Returned, ThunkArg>
 }

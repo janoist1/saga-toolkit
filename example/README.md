@@ -16,7 +16,7 @@ This example covers 4 main patterns found in real-world applications:
 ### 2. **Cancellable Search (`takeLatestAsync`)**
 *   **Use Case**: Type-ahead search. If the user types "A", "AB", "ABC" quickly, you only want the result for "ABC".
 *   **Feature**: When a new action comes in, `takeLatestAsync` automatically cancels the previous running Saga task.
-*   **Bridge Magic**: `saga-toolkit` ensures the *Promise* of the cancelled action is rejected with an `Aborted` error, so your component knows to ignore it.
+*   **Bridge Magic**: `saga-toolkit` ensures the *Promise* of the cancelled action is rejected with an `AbortError`, so your component knows to ignore it.
 
 ### 3. **Blocking Composition (`putAsync`)**
 *   **Use Case**: App initialization. You want to trigger a 'Search' action from your 'Init' saga and *wait* for it to finish before logging "Init Complete".
@@ -64,18 +64,18 @@ export const addTodo = createSagaAction<Todo, string>('todo/addTodo')
 **Writing the Saga:**
 ```typescript
 // src/sagas.ts
-function* addTodoSaga(action: PayloadAction<string>) {
-  // Call API
-  const newTodo = yield call(api.addTodo, action.payload)
+function* addTodoSaga(action: SagaPendingAction<typeof actions.addTodo>) {
+  // The argument passed to addTodo() is in meta.arg
+  const newTodo: Todo = yield call(api.addTodo, action.meta.arg)
   // RETURN value becomes the fulfilled payload!
   return newTodo 
 }
 
 // Watcher
-yield takeEveryAsync(actions.addTodo.pending.type, addTodoSaga)
+yield takeEveryAsync(actions.addTodo, addTodoSaga)
 ```
 
-**consuming in Component:**
+**Consuming in a Component:**
 ```typescript
 // src/App.tsx
 const handleAdd = async () => {
