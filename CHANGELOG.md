@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.6.0] - 2026-12-22
+### Fixed
+- `takeAggregateAsync`: aborting the first caller no longer rejects everyone who shares its run (regression in 2.5.0). The worker is cancelled only when all callers have aborted.
+- `takeAggregateAsync`: an action dispatched right after an `abort()` no longer joins the aborted run. This made effects that abort on cleanup fail in React StrictMode.
+- `takeAggregateAsync`: different `Map`, `Set`, `File`, `FormData`, `NaN`/`null` or function-containing args no longer share a result. Args that only differ in key order now do.
+- `takeAggregateAsync`: cancelling the watcher right after a dispatch no longer leaves joined promises pending forever.
+- Two watchers on the same saga action: the first one serves it again. In 2.5.0 neither ran, and the promise rejected after 30 seconds.
+- Workers now run for actions that have a `requestId` but no waiting promise, such as `fetchUser.fulfilled` or a regular `createAsyncThunk`. They used to be skipped silently, leaking an internal entry each time.
+- Cancelling a watcher while `pending` is being dispatched rejects the promise immediately, not after 30 seconds with a misleading "not picked up" error.
+- Redux Toolkit 2: `fetchUser.settled` exists at runtime (it was only in the types), and `fetchUser(arg, { signal })` respects the signal.
+- Type declarations no longer import the undeclared `redux` package, which failed to resolve with pnpm.
+
+### Changed
+- Every cancellation now rejects with `name: 'AbortError'` and sets `meta.aborted`. The message is still "Aborted".
+- `useSagaActions`: args that accept `undefined` are optional, and the `{ signal }` config of RTK 2 can be passed.
+- `takeAggregateAsync` runs with less overhead, and no watchdog timer is created for actions that a saga picks up immediately.
+- The package no longer bundles part of redux 4.
+- Public functions have documentation comments that show up in editors.
+- CI also runs the type check and tests against Redux Toolkit 2 with React 19.
+
+### Deprecated
+- `SagaActionFromCreator`: it resolves to `any`. Use `SagaPendingAction`.
+
 ## [2.5.0] - 2026-07-17
 ### Added
 - **Type-safe effect overloads**: `takeEveryAsync` / `takeLatestAsync` / `takeAggregateAsync` now also accept the saga action creator itself — `takeEveryAsync(fetchUser, saga)` — inferring the worker's action type *and* enforcing its return type automatically (no more manual `SagaActionFromCreator` annotations).

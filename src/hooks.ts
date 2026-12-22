@@ -1,21 +1,25 @@
 import { useMemo, useRef } from 'react'
 import { useDispatch, shallowEqual } from 'react-redux'
-import { bindActionCreators, ActionCreatorsMapObject } from 'redux'
-import type { AsyncThunk } from '@reduxjs/toolkit'
+import { bindActionCreators } from '@reduxjs/toolkit'
+import type { ActionCreatorsMapObject } from '@reduxjs/toolkit'
+import type { AnyAsyncThunk } from './internalTypes'
 
 /** Unwrapped thunk promise that still exposes the thunk's abort(). */
 export type AbortablePromise<T> = Promise<T> & { abort: (reason?: string) => void }
 
 // Returned/ThunkArg are read structurally off the fulfilled/pending action creators instead of
 // `Thunk extends AsyncThunk<infer R, infer A, any>` — the infer pattern breaks under RTK 2's types
-type ThunkReturned<Thunk extends AsyncThunk<any, any, any>> = ReturnType<Thunk['fulfilled']>['payload']
-type ThunkArgOf<Thunk extends AsyncThunk<any, any, any>> = ReturnType<Thunk['pending']>['meta']['arg']
+type ThunkReturned<Thunk extends AnyAsyncThunk> = ReturnType<Thunk['fulfilled']>['payload']
+type ThunkArgOf<Thunk extends AnyAsyncThunk> = ReturnType<Thunk['pending']>['meta']['arg']
+// RTK 2.7+ also accepts a config after the arg: `{ signal }`
+type ThunkConfigParams<Thunk extends AnyAsyncThunk> = Parameters<Thunk> extends [unknown?, ...infer Config] ? Config : []
 
-type BoundSagaAction<Thunk extends AsyncThunk<any, any, any>> =
-    (arg: ThunkArgOf<Thunk>) => AbortablePromise<ThunkReturned<Thunk>>
+type BoundSagaAction<Thunk extends AnyAsyncThunk> = undefined extends ThunkArgOf<Thunk>
+    ? (arg?: ThunkArgOf<Thunk>, ...config: ThunkConfigParams<Thunk>) => AbortablePromise<ThunkReturned<Thunk>>
+    : (arg: ThunkArgOf<Thunk>, ...config: ThunkConfigParams<Thunk>) => AbortablePromise<ThunkReturned<Thunk>>
 
 type HookResult<M extends ActionCreatorsMapObject> = {
-    [K in keyof M]: M[K] extends AsyncThunk<any, any, any>
+    [K in keyof M]: M[K] extends AnyAsyncThunk
     ? BoundSagaAction<M[K]>
     : M[K]
 }
@@ -28,6 +32,22 @@ function useShallowStable<T>(value: T): T {
     return ref.current
 }
 
+/**
+ * Binds action creators to `dispatch`. Saga actions (and any other async thunk) return a promise of
+ * the unwrapped result, with an `abort()` method. Plain action creators work as usual.
+ *
+ * The returned object is stable as long as the same action creators are passed, so it is safe to use
+ * in dependency arrays.
+ *
+ * @example
+ * const { fetchUser } = useSagaActions({ fetchUser: actions.fetchUser })
+ *
+ * useEffect(() => {
+ *     const promise = fetchUser(id)
+ *     promise.then(setUser, handleError)
+ *     return () => promise.abort()
+ * }, [fetchUser, id])
+ */
 export const useSagaActions = <M extends ActionCreatorsMapObject>(actions: M): HookResult<M> => {
     const dispatch = useDispatch()
     // Ensure the actions object is referentially stable if its content is shallowly equal

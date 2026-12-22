@@ -22,36 +22,46 @@ A `src/index.ts`-ben található `createSagaAction` egy wrapper a szabványos `c
 
 ```typescript
 // Egyszerűsített pszeudókód
-const thunk = createAsyncThunk(type, (_, { requestId }) => {
-    // 1. Regisztráljuk a kérést a requestId alapján
+const thunk = createAsyncThunk(
+    type,
     // 2. Visszaadunk egy Promise-t, ami addig "függőben" marad, amíg a Saga nem végez
-    return addRequest(requestId);
-});
+    (_, { requestId, signal }) => addRequest(requestId, signal),
+    // 1. Közvetlenül a `pending` action előtt bejelentjük a kérést a requestId alapján
+    { getPendingMeta: ({ requestId }) => announceRequest(requestId, `${type}/pending`) },
+);
 ```
 
 Amikor a felhasználó dispatch-eli ezt az action-t:
 1.  Az RTK generál egy egyedi `requestId`-t.
-2.  A thunk "payload creator" függvénye meghívódik.
-3.  Az `addRequest` (ld. `src/utils.ts`) létrehoz egy `Deferred` objektumot (promise, resolve, reject) és elmenti a belső `requests` tárolóba a `requestId` kulcs alá.
+2.  Az `announceRequest` bejegyzi a kérést a belső `requests` tárolóba, majd az RTK dispatch-eli a `pending` action-t. A bejegyzésből tudják az effektek, hogy az action eredményére vár valaki.
+3.  A thunk "payload creator" függvénye meghívódik, és az `addRequest` (ld. `src/utils.ts`) egy `Deferred` objektumot (promise, resolve, reject) rendel a bejegyzéshez.
 4.  A thunk visszaadja ezt a Promise-t a komponensnek, így az `await dispatch(...)` hívás várakozó állapotba kerül.
 
 ### 2.2. A Saga Interceptálása (`takeEveryAsync` / `wrap`)
 A Saga oldalon a `takeEveryAsync` vagy `takeLatestAsync` (`src/effects.ts`) nem közvetlenül a felhasználó sagáját futtatja, hanem egy `wrap` (src/utils.ts) által burkolt verziót.
 
 Amikor az action beérkezik a middleware-be:
-1.  A wrapped saga kinyeri a `requestId`-t az action `meta` tulajdonságából.
-2.  A `getRequest` generátorral kikeresi a memóriából a hozzá tartozó `Deferred` objektumot.
-3.  Elindítja a felhasználó eredeti sagáját (`worker`).
+1.  A `findRequest` megkeresi az action-höz tartozó kérést. Ha nincs ilyen (sima action, `fulfilled`, normál thunk), a saga promise-kezelés nélkül fut le.
+2.  A `pickUp` átveszi a kérést, és megvárja, amíg a thunk is készen áll az eredmény fogadására.
+3.  Az `execute` elindítja a felhasználó eredeti sagáját (`worker`), és közben figyeli a kérés `signal`-ját.
 4.  **Ha a saga sikeresen visszatér:** Meghívja a `deferred.resolve(result)`-ot. Ezzel a UI oldalon a Promise `fulfilled` állapotba kerül.
 5.  **Ha a saga hibát dob:** Meghívja a `deferred.reject(error)`-t. A UI oldalon a Promise `rejected` lesz.
 
 ### 2.3. Cancellation (Megszakítás)
 A `src/effects.ts`-ben a `takeLatestAsync` implementációja különleges. Mivel a `takeLatest` lényege, hogy az új action törli az előzőt:
 1.  Ha jön egy új action, a `takeLatestAsync` leállítja az előző saga taskot (`cancel`).
-2.  Ezen felül megkeresi az előző `requestId`-hez tartozó kérést is, és meghívja rajta az `abort()`-ot (ha van).
-3.  Ez biztosítja, hogy a React komponensben lévő `await` hívás azonnal hibát dobjon (vagy `Aborted` állapotba kerüljön), ne maradjon beragadva örökre.
+2.  A leállított task `finally` ága (`release`) `AbortError`-ral elutasítja a hozzá tartozó kérést, és törli a tárolóból.
+3.  Ez biztosítja, hogy a React komponensben lévő `await` hívás azonnal hibát dobjon, ne maradjon beragadva örökre.
 
-### 2.4. `putAsync`
+Fordított irányban a `promise.abort()` a kérés `signal`-ján keresztül állítja le a futó sagát (`execute`).
+
+### 2.4. Közös futás (`takeAggregateAsync`)
+Az azonos argumentummal érkező action-ök egyetlen saga futás eredményén osztoznak:
+1.  Az `argKey` (`src/argKey.ts`) az argumentumból kulcsot képez. Ami nem olvasható ki biztonságosan (`Map`, `File`, függvény), azt csak önmagával tekinti egyenlőnek, így két hívó soha nem kaphatja meg egymás eredményét.
+2.  Az első action elindítja a futást, a többi csatlakozik hozzá (`join`).
+3.  Az `abort()` csak azt a hívót érinti, aki meghívta. A saga akkor áll le, ha már minden hívó megszakította a kérését.
+
+### 2.5. `putAsync`
 Ez az effekt (`src/effects.ts`) lehetővé teszi, hogy egy saga dispatch-eljen egy *másik* saga action-t, és megvárja annak az eredményét, mintha csak egy `call` effekt lenne.
 
 Működése:
@@ -67,10 +77,13 @@ Működése:
 - **`src/index.ts`**: A belépési pont. Itt definiálják a `createSagaAction`-t, ami létrehozza a kapcsolatot az RTK és a rendszer között.
 - **`src/utils.ts`**: A "motorháztető alatti" logika.
     - `requests`: A globális állapottároló a futó kéréseknek.
-    - `addRequest`: Promise létrehozása és tárolása.
-    - `wrap`: A magas szintű függvény, ami a felhasználói sagát vezérli és jelenti az eredményt a Promise-nak.
+    - `announceRequest`, `addRequest`: A kérés bejegyzése, majd a Promise létrehozása.
+    - `execute`: Lefuttatja a felhasználói sagát, és jelenti az eredményt a Promise-nak.
+    - `wrap`: Összeköti az action-t a hozzá tartozó kéréssel és az `execute`-tal.
+- **`src/argKey.ts`**: Az argumentumok összehasonlítása a `takeAggregateAsync` számára.
+- **`src/hooks.ts`**: A `useSagaActions` React hook.
 - **`src/effects.ts`**: Redux Saga effekt wrapper-ek.
-    - `takeEveryAsync`, `takeLatestAsync`: Ezek biztosítják, hogy minden saga futás automatikusan be legyen kötve a `wrap` mechanizmusba.
+    - `takeEveryAsync`, `takeLatestAsync`, `takeAggregateAsync`: Ezek biztosítják, hogy minden saga futás automatikusan be legyen kötve a `wrap` mechanizmusba.
     - `putAsync`: Kényelmi funkció saga-ból saga hívásra.
 
 ## 4. Összehasonlítás Alternatívákkal (Zustand, Jotai)

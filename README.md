@@ -52,7 +52,7 @@ npm run dev
 npm install saga-toolkit
 ```
 
-*Peer Dependencies: `@reduxjs/toolkit`, `redux-saga`*
+*Peer dependencies: `@reduxjs/toolkit` (1.9.5+ or 2.x), `redux-saga`, `react`, `react-redux`*
 
 ## Usage Guide
 
@@ -85,6 +85,7 @@ const slice = createSlice({
         state.loading = false
         state.data = action.payload
       })
+      .addCase(fetchUser.rejected, (state) => { state.loading = false })
   },
 })
 
@@ -145,6 +146,18 @@ const UserComponent = ({ id }: { id: string }) => {
 }
 ```
 
+To cancel the saga when the component unmounts or the input changes, call `abort()`:
+
+```tsx
+useEffect(() => {
+  const promise = actions.fetchUser(id)
+  promise.then(setUser, (error) => {
+    if (error.name !== 'AbortError') showError(error)
+  })
+  return () => promise.abort()
+}, [actions, id])
+```
+
 #### Option B: The Manual Way (Classic Redux)
 If you prefer standard Redux patterns or need to access the raw action object, you can dispatch manually.
 
@@ -186,14 +199,17 @@ Spawns a `saga` on each action.
 - Automatically resolves/rejects the promise associated with the action.
 - Pass the **action creator** (`takeEveryAsync(fetchUser, saga)`) for full type inference, or a classic pattern/string.
 - Calling `promise.abort()` on the dispatched action **cancels the running saga**.
+- A pattern may also match actions nobody is awaiting (plain actions, `fetchUser.fulfilled`, a regular `createAsyncThunk`). The worker then simply runs, as with `takeEvery`.
 
 ### `takeLatestAsync(patternOrCreator, saga, ...args)`
 Same as `takeEveryAsync`, but cancels previous running task on new actions.
-- Propagates cancellation to the saga and rejects the promise with "Aborted".
+- Propagates cancellation to the saga and rejects the superseded promise with an `AbortError` (message: "Aborted"). In reducers, check `action.meta.aborted`.
 
 ### `takeAggregateAsync(patternOrCreator, saga, ...args)`
 Wait for the saga to finish. Identical actions (same `meta.arg`, compared structurally) dispatched while it's running share the **same promise result**; actions with different args run independently.
 - Perfect for de-duplicating rapid "Refresh" calls.
+- `abort()` only rejects the promise it is called on. The saga is cancelled once **every** caller has aborted.
+- Key order doesn't matter when args are compared. `Map`, `Set`, `File`, functions and similar values are only equal to themselves.
 
 ### `putAsync(action)`
 Dispatches an action and waits for its Saga to finish.
@@ -201,12 +217,22 @@ Dispatches an action and waits for its Saga to finish.
 - Typed: `const result = yield* putAsync(otherAction())` infers the result type.
 
 ### `SagaPendingAction<typeof actionCreator>`
-TypeScript helper: the pending action your worker saga receives (typed `meta.arg` included). `SagaActionFromCreator` is kept for backwards compatibility.
+TypeScript helper: the pending action your worker saga receives (typed `meta.arg` included). The older `SagaActionFromCreator` still works but resolves to `any`, so prefer this one.
 
 ### `useSagaActions(actions)`
 React hook that binds actions to dispatch and automatically unwraps the returned promise.
 - **Stable**: Uses shallow comparison on the input object to prevent infinite loops.
 - **Returns**: An object with the same keys, where each thunk returns `Promise<Result>` (unwrapped) that also exposes **`.abort()`** for cancellation; plain action creators are passed through unchanged.
+
+## Development
+
+```bash
+npm ci
+npm test          # tests in watch mode
+npm run check     # everything CI runs: lint, type check, tests, build
+```
+
+The lockfile pins the oldest supported peer versions. A separate CI job runs the tests against Redux Toolkit 2 and React 19.
 
 ## License
 

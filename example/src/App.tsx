@@ -57,22 +57,16 @@ function App() {
         const val = e.target.value
         setLocalSearch(val)
 
-        // @ts-ignore
-        actions.searchTodos(val).then((result: any) => {
-            // NOTE: For now, useSagaActions unwraps everything, so we get the payload directly!
-            // But be careful: if we want the full action object for specific matching, 
-            // the helper assumes we just want the result.
-            // However, with standard async thunks, .then(result) usually returns result.
-            // Our helper returns the unwrapped promise result.
-
+        try {
+            const result = await actions.searchTodos(val)
             console.log('Search finished:', result.length)
-        }).catch((err: any) => {
-            if (err.message === 'Aborted') {
+        } catch (err) {
+            if ((err as Error).name === 'AbortError') {
                 console.log('Previous search aborted (Expected behavior)')
             } else {
                 console.error('Search error', err)
             }
-        })
+        }
     }
 
     // Demonstration 4: Aggregated Refresh (takeAggregateAsync)
@@ -85,7 +79,6 @@ function App() {
         const p3 = actions.refreshTodos()
 
         const results = await Promise.all([p1, p2, p3])
-        // @ts-ignore
         console.log('Aggregated results received:', results[0])
     }
 
